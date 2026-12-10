@@ -1,91 +1,62 @@
-import logging
-
-from homeassistant.components.device_tracker import TrackerEntity
-from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant, callback
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.components.device_tracker import SourceType, TrackerEntity
+from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
-from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .client import TrackerDevice
-from .common import DOMAIN
-from .coordinator import GpsCoordinator
+from .coordinator import One2TrackConfigEntry
+from .entity import One2TrackEntity, async_add_device_entities
+from .parsing import to_float
 
-LOGGER = logging.getLogger(__name__)
+DEFAULT_ACCURACY_M = 10
 
 
 async def async_setup_entry(
     hass: HomeAssistant,
-    entry: ConfigEntry,
+    entry: One2TrackConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """Add an entry."""
-    LOGGER.debug("one2track async_setup_entry")
-
-    coordinator: GpsCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
-
-    devices: list[TrackerDevice] = coordinator.data or []
-
-    LOGGER.info("Adding %s found one2track devices", len(devices))
-
-    async_add_entities(
-        [One2TrackDeviceTracker(coordinator, device) for device in devices],
-        update_before_add=False,
+    coordinator = entry.runtime_data.coordinator
+    async_add_device_entities(
+        entry,
+        coordinator,
+        async_add_entities,
+        lambda device: [One2TrackDeviceTracker(coordinator, device)],
     )
 
-    LOGGER.debug("Done adding all trackers.")
 
+class One2TrackDeviceTracker(One2TrackEntity, TrackerEntity):
+    _attr_name = None
+    _attr_icon = "mdi:watch-variant"
+    _attr_source_type = SourceType.GPS
 
-class One2TrackDeviceTracker(CoordinatorEntity, TrackerEntity):
-    _device: TrackerDevice
-
-    def __init__(self, coordinator: GpsCoordinator, device: TrackerDevice) -> None:
-        super().__init__(coordinator)
-        self._device = device
+    def __init__(self, coordinator, device) -> None:
+        super().__init__(coordinator, device)
         self._attr_unique_id = device["uuid"]
 
     @property
-    def name(self):
-        """Return the name of the device."""
-        return self._device["name"]
+    def location_accuracy(self) -> float:
+        meta = (self.device.get("last_location") or {}).get("meta_data") or {}
+        accuracy = to_float(meta.get("accuracy_meters"))
+        return accuracy if accuracy is not None else DEFAULT_ACCURACY_M
 
     @property
-    def source_type(self):
-        """Return the source type, eg gps or router, of the device."""
-        return "gps"
+    def latitude(self) -> float | None:
+        return to_float((self.device.get("last_location") or {}).get("latitude"))
 
     @property
-    def location_accuracy(self):
-        """Return the gps accuracy of the device in meters."""
-        meta = self._device.get("last_location", {}).get("meta_data")
-        if meta and "accuracy_meters" in meta:
-            return meta["accuracy_meters"]
-        return 10
-
-    @property
-    def device_info(self) -> DeviceInfo:
-        """Return the device_info of the device."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, self._device["uuid"])},
-            serial_number=self._device["serial_number"],
-            name=self._device["name"],
-        )
-
-    @property
-    def icon(self):
-        return "mdi:watch-variant"
+    def longitude(self) -> float | None:
+        return to_float((self.device.get("last_location") or {}).get("longitude"))
 
     @property
     def extra_state_attributes(self):
-        """Return device specific attributes."""
-        location = self._device.get("last_location", {})
-        simcard = self._device.get("simcard", {})
+        device = self.device
+        location = device.get("last_location") or {}
+        simcard = device.get("simcard") or {}
         return {
-            "serial_number": self._device["serial_number"],
-            "uuid": self._device["uuid"],
-            "name": self._device["name"],
-            "status": self._device["status"],
-            "phone_number": self._device["phone_number"],
+            "serial_number": device.get("serial_number"),
+            "uuid": device.get("uuid"),
+            "name": device.get("name"),
+            "status": device.get("status"),
+            "phone_number": device.get("phone_number"),
             "tariff_type": simcard.get("tariff_type"),
             "balance_cents": simcard.get("balance_cents"),
             "last_communication": location.get("last_communication"),
@@ -98,37 +69,3 @@ class One2TrackDeviceTracker(CoordinatorEntity, TrackerEntity):
             "host": location.get("host"),
             "port": location.get("port"),
         }
-
-    @property
-    def latitude(self):
-        """Return latitude value of the device."""
-        val = self._device.get("last_location", {}).get("latitude")
-        if val is not None:
-            try:
-                return float(val)
-            except (ValueError, TypeError):
-                return None
-        return None
-
-    @property
-    def longitude(self):
-        """Return longitude value of the device."""
-        val = self._device.get("last_location", {}).get("longitude")
-        if val is not None:
-            try:
-                return float(val)
-            except (ValueError, TypeError):
-                return None
-        return None
-
-    @callback
-    def _handle_coordinator_update(self) -> None:
-        """Respond to a DataUpdateCoordinator update."""
-        new_data: list[TrackerDevice] = self.coordinator.data
-        if new_data:
-            me = next((x for x in new_data if x["uuid"] == self.unique_id), None)
-            if me:
-                self._device = me
-            else:
-                LOGGER.error("Tracker %s not found in new data", self.unique_id)
-        self.async_write_ha_state()

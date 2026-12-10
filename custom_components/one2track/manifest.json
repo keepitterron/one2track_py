@@ -1,15 +1,14 @@
 {
   "domain": "one2track",
   "name": "One2Track",
-  "codeowners": ["@vandernorth"],
+  "codeowners": [
+    "@keepitterron"
+  ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://github.com/vandernorth/one2track",
-  "homekit": {},
+  "documentation": "https://github.com/keepitterron/one2track_py",
   "iot_class": "cloud_polling",
-  "issue_tracker": "https://github.com/vandernorth/one2track/issues",
+  "issue_tracker": "https://github.com/keepitterron/one2track_py/issues",
   "requirements": [],
-  "ssdp": [],
-  "version": "1.0.3",
-  "zeroconf": []
+  "version": "1.2.0"
 }

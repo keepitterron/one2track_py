@@ -1,154 +1,120 @@
-import logging
+from collections.abc import Awaitable, Callable
 
 import voluptuous as vol
-from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.target import TargetSelection, async_extract_referenced_entity_ids
 
-from .client import GpsClient, TrackerDevice
+from .actions import async_locate, async_power_off, async_send_message
 from .common import DOMAIN
-from .coordinator import GpsCoordinator
-
-LOGGER = logging.getLogger(__name__)
+from .coordinator import One2TrackData
 
 SERVICE_SEND_MESSAGE = "send_message"
 SERVICE_FORCE_UPDATE = "force_update"
 SERVICE_POWER_OFF = "power_off"
 ATTR_MESSAGE = "message"
 
+TARGET_SCHEMA = cv.make_entity_service_schema({})
+SEND_MESSAGE_SCHEMA = cv.make_entity_service_schema(
+    {vol.Required(ATTR_MESSAGE): vol.All(cv.string, str.strip, vol.Length(min=1))}
+)
 
-def _resolve_device_uuid(hass: HomeAssistant, entity_ids: list[str]) -> str:
-    """Resolve a target entity ID to a One2Track device UUID."""
-    if not entity_ids:
-        raise HomeAssistantError("No target entity specified")
-
-    registry = er.async_get(hass)
-
-    for entity_id in entity_ids:
-        entry = registry.async_get(entity_id)
-        if entry and entry.platform == DOMAIN:
-            unique_id = entry.unique_id
-            # device_tracker unique_id is the raw UUID, but sensor entities
-            # use {uuid}_{key} format — match against known device UUIDs
-            for entry_data in hass.data.get(DOMAIN, {}).values():
-                if not isinstance(entry_data, dict):
-                    continue
-                coordinator = entry_data.get("coordinator")
-                if coordinator and coordinator.data:
-                    for device in coordinator.data:
-                        device_uuid = device.get("uuid", "")
-                        if unique_id == device_uuid or unique_id.startswith(f"{device_uuid}_"):
-                            return device_uuid
-            # Fall back to raw unique_id if no coordinator match
-            return unique_id
-
-    raise HomeAssistantError(f"Could not resolve One2Track device from {entity_ids}")
+type DeviceAction = Callable[[One2TrackData, str], Awaitable[None]]
 
 
-def _get_client_for_uuid(hass: HomeAssistant, device_uuid: str) -> GpsClient:
-    """Find the API client that manages a given device UUID."""
-    for entry_data in hass.data.get(DOMAIN, {}).values():
-        if not isinstance(entry_data, dict):
+def _resolve_targets(hass: HomeAssistant, call: ServiceCall) -> dict[str, One2TrackData]:
+    """Map the call's target (entities, devices, areas, floors, labels) to watch UUIDs.
+
+    Anything explicitly targeted must be One2Track; areas, floors and labels may
+    contain other things, which are ignored.
+    """
+    ent_reg = er.async_get(hass)
+    dev_reg = dr.async_get(hass)
+    selection = TargetSelection(call.data)
+    selected = async_extract_referenced_entity_ids(hass, selection)
+
+    device_ids = set(selected.referenced_devices)
+    for entity_id in selected.referenced | selected.indirectly_referenced:
+        entity = ent_reg.async_get(entity_id)
+        if entity is None or entity.platform != DOMAIN or entity.device_id is None:
+            if entity_id in selection.entity_ids:
+                raise ServiceValidationError(f"{entity_id} is not a One2Track entity")
             continue
-        coordinator: GpsCoordinator = entry_data.get("coordinator")
-        if coordinator and coordinator.data:
-            devices: list[TrackerDevice] = coordinator.data
-            for device in devices:
-                if device.get("uuid") == device_uuid:
-                    return entry_data["api_client"]
+        device_ids.add(entity.device_id)
 
-    raise HomeAssistantError(f"No One2Track client found for device {device_uuid}")
+    targets: dict[str, One2TrackData] = {}
+    for device_id in device_ids:
+        device = dev_reg.async_get(device_id)
+        uuid = next(
+            (ident for domain, ident in (device.identifiers if device else ()) if domain == DOMAIN),
+            None,
+        )
+        if device is None or uuid is None:
+            if device_id in selection.device_ids:
+                raise ServiceValidationError(f"Device {device_id} is not a One2Track device")
+            continue
+        targets[uuid] = _runtime_data_for(hass, device, uuid)
+
+    if not targets:
+        raise ServiceValidationError("No One2Track watch found in the selected target")
+    return targets
 
 
-async def async_setup_services(hass: HomeAssistant) -> None:
-    """Set up One2Track services."""
-    if hass.services.has_service(DOMAIN, SERVICE_SEND_MESSAGE):
+def _runtime_data_for(hass: HomeAssistant, device: dr.DeviceEntry, uuid: str) -> One2TrackData:
+    for entry_id in device.config_entries:
+        entry = hass.config_entries.async_get_entry(entry_id)
+        if (
+            entry is not None
+            and entry.domain == DOMAIN
+            and entry.state is ConfigEntryState.LOADED
+            and uuid in (entry.runtime_data.coordinator.data or {})
+        ):
+            return entry.runtime_data
+    raise ServiceValidationError(f"One2Track device {device.name or uuid} is not available")
+
+
+async def _run_for_targets(hass: HomeAssistant, call: ServiceCall, action: DeviceAction) -> None:
+    """Run the action on every targeted watch, even if one of them fails."""
+    targets = _resolve_targets(hass, call)
+    failures: list[tuple[str, HomeAssistantError]] = []
+    for uuid, data in targets.items():
+        try:
+            await action(data, uuid)
+        except HomeAssistantError as err:
+            name = (data.coordinator.data or {}).get(uuid, {}).get("name") or uuid
+            failures.append((name, err))
+
+    if not failures:
         return
+    if len(targets) == 1:
+        raise failures[0][1]
+    raise HomeAssistantError("; ".join(f"{name}: {err}" for name, err in failures))
+
+
+@callback
+def async_setup_services(hass: HomeAssistant) -> None:
+    """Register the One2Track services (once, when the integration loads)."""
 
     async def handle_send_message(call: ServiceCall) -> None:
-        entity_ids = call.data.get("entity_id", [])
-        if isinstance(entity_ids, str):
-            entity_ids = [entity_ids]
-
         message = call.data[ATTR_MESSAGE]
-        device_uuid = _resolve_device_uuid(hass, entity_ids)
-        client = _get_client_for_uuid(hass, device_uuid)
-
-        LOGGER.info("Sending message to %s: %s", device_uuid, message)
-        success = await client.send_message(device_uuid, message)
-        if not success:
-            raise HomeAssistantError("Failed to send message to One2Track device")
+        await _run_for_targets(
+            hass, call, lambda data, uuid: async_send_message(data, uuid, message)
+        )
 
     async def handle_force_update(call: ServiceCall) -> None:
-        entity_ids = call.data.get("entity_id", [])
-        if isinstance(entity_ids, str):
-            entity_ids = [entity_ids]
-
-        device_uuid = _resolve_device_uuid(hass, entity_ids)
-        client = _get_client_for_uuid(hass, device_uuid)
-
-        LOGGER.info("Requesting force update for %s", device_uuid)
-        success = await client.force_update(device_uuid)
-        if not success:
-            raise HomeAssistantError("Failed to activate positioning mode on One2Track device")
-
-        for entry_data in hass.data.get(DOMAIN, {}).values():
-            if not isinstance(entry_data, dict):
-                continue
-            coordinator: GpsCoordinator = entry_data.get("coordinator")
-            if coordinator:
-                await coordinator.async_request_refresh()
+        await _run_for_targets(hass, call, async_locate)
 
     async def handle_power_off(call: ServiceCall) -> None:
-        entity_ids = call.data.get("entity_id", [])
-        if isinstance(entity_ids, str):
-            entity_ids = [entity_ids]
-
-        device_uuid = _resolve_device_uuid(hass, entity_ids)
-        client = _get_client_for_uuid(hass, device_uuid)
-
-        LOGGER.info("Sending power off to %s", device_uuid)
-        success = await client.power_off(device_uuid)
-        if not success:
-            raise HomeAssistantError("Failed to power off One2Track device")
+        await _run_for_targets(hass, call, async_power_off)
 
     hass.services.async_register(
-        DOMAIN,
-        SERVICE_SEND_MESSAGE,
-        handle_send_message,
-        schema=vol.Schema(
-            {
-                vol.Required("entity_id"): vol.Any(str, [str]),
-                vol.Required(ATTR_MESSAGE): str,
-            }
-        ),
+        DOMAIN, SERVICE_SEND_MESSAGE, handle_send_message, schema=SEND_MESSAGE_SCHEMA
     )
-
     hass.services.async_register(
-        DOMAIN,
-        SERVICE_FORCE_UPDATE,
-        handle_force_update,
-        schema=vol.Schema(
-            {
-                vol.Required("entity_id"): vol.Any(str, [str]),
-            }
-        ),
+        DOMAIN, SERVICE_FORCE_UPDATE, handle_force_update, schema=TARGET_SCHEMA
     )
-
-    hass.services.async_register(
-        DOMAIN,
-        SERVICE_POWER_OFF,
-        handle_power_off,
-        schema=vol.Schema(
-            {
-                vol.Required("entity_id"): vol.Any(str, [str]),
-            }
-        ),
-    )
-
-
-async def async_unload_services(hass: HomeAssistant) -> None:
-    """Unload One2Track services."""
-    hass.services.async_remove(DOMAIN, SERVICE_SEND_MESSAGE)
-    hass.services.async_remove(DOMAIN, SERVICE_FORCE_UPDATE)
-    hass.services.async_remove(DOMAIN, SERVICE_POWER_OFF)
+    hass.services.async_register(DOMAIN, SERVICE_POWER_OFF, handle_power_off, schema=TARGET_SCHEMA)

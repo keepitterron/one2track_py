@@ -11,3 +11,7 @@ CONF_PASSWORD = "Password"
 CONF_ID = "AccountID"
 
 LOGGER = logging.getLogger(__package__)
+
+# After "locate now", the watch needs time to get a fix and upload it,
+# so the portal is polled again after each of these delays (seconds).
+LOCATE_REFRESH_DELAYS = (30, 90)

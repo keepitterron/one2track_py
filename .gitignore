@@ -1,8 +1,10 @@
-debug
-.idea
-.context/
-__pycache__/
+*.egg-info/
 *.pyc
-.venv/
-uv.lock
+.context/
+.idea
 .pytest_cache/
+.ruff_cache/
+.venv/
+__pycache__/
+debug
+uv.lock

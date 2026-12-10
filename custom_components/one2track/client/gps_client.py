@@ -1,5 +1,7 @@
+import asyncio
 import logging
 import re
+from collections.abc import Callable
 from http.cookies import SimpleCookie
 
 from aiohttp import ClientSession
@@ -26,6 +28,7 @@ class GpsClient:
         self.session = session
         self._cookie: str = ""
         self._csrf: str = ""
+        self._auth_lock = asyncio.Lock()
 
     async def install(self) -> str:
         await self._get_csrf()
@@ -34,7 +37,14 @@ class GpsClient:
 
     async def update(self) -> list[TrackerDevice]:
         await self._ensure_authenticated()
-        return await self._get_device_data()
+        try:
+            return await self._get_device_data()
+        except AuthenticationError:
+            # Usually the portal session simply expired: log in again once with
+            # the stored credentials. Only a failing login means bad credentials.
+            _LOGGER.debug("Session rejected while polling, logging in again")
+            await self._ensure_authenticated()
+            return await self._get_device_data()
 
     async def power_off(self, device_uuid: str) -> bool:
         """Shut down the device remotely."""
@@ -46,38 +56,41 @@ class GpsClient:
 
     async def send_message(self, device_uuid: str, message: str) -> bool:
         """Send a text message to a One2Track device."""
-        await self._ensure_authenticated()
-        csrf = await self._fresh_csrf_token()
-
         url = f"{BASE_URL}/devices/{device_uuid}/messages"
         headers = {
-            "x-csrf-token": csrf,
             "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
             "accept": "text/vnd.turbo-stream.html, text/html, application/xhtml+xml",
         }
-        data = {
-            "utf8": "✓",
-            "authenticity_token": csrf,
-            "device_message[message]": message,
-        }
-
-        response = await self._request(url, data=data, extra_headers=headers)
-        return response.status == 200
+        return await self._post_action(
+            url,
+            lambda csrf: {
+                "utf8": "✓",
+                "authenticity_token": csrf,
+                "device_message[message]": message,
+            },
+            headers,
+        )
 
     # ------------------------------------------------------------------
     # Internal auth flow
     # ------------------------------------------------------------------
 
     async def _ensure_authenticated(self) -> None:
-        if not self._cookie:
-            _LOGGER.debug("No session cookie, performing login")
-            await self._get_csrf()
-            await self._login()
-            await self._get_user_id()
+        async with self._auth_lock:
+            if not self._cookie:
+                _LOGGER.debug("No session cookie, performing login")
+                await self._get_csrf()
+                await self._login()
+                await self._get_user_id()
+
+    def _clear_session(self) -> None:
+        self._cookie = ""
+        self._csrf = ""
 
     async def _get_csrf(self) -> None:
         response = await self._request(LOGIN_URL)
         if response.status != 200:
+            response.release()
             # No credentials were sent yet, so a non-200 here can never confirm
             # bad credentials — treat it as a transient/site issue.
             raise SiteUnavailableError(f"Login page unavailable (status {response.status})")
@@ -97,6 +110,7 @@ class GpsClient:
             "user[remember_me]": "1",
         }
         response = await self._request(LOGIN_URL, data=login_data, allow_redirects=False)
+        response.release()
 
         if response.status == 302:
             new_cookie = self._extract_cookie(response)
@@ -119,6 +133,7 @@ class GpsClient:
 
     async def _get_user_id(self) -> str:
         response = await self._request(f"{BASE_URL}/", allow_redirects=False)
+        response.release()
         if response.status >= 500 or response.status == 429:
             raise SiteUnavailableError(f"Account page unavailable (status {response.status})")
         if response.status != 302 or "Location" not in response.headers:
@@ -132,6 +147,7 @@ class GpsClient:
         """Fetch a fresh CSRF token (needed before each action request)."""
         response = await self._request(LOGIN_URL)
         if response.status != 200:
+            response.release()
             raise SiteUnavailableError(f"Could not get CSRF token (status {response.status})")
 
         html = await response.text()
@@ -142,23 +158,75 @@ class GpsClient:
 
     async def _send_function(self, device_uuid: str, code: str, name: str) -> bool:
         """Send a function command to a device."""
-        await self._ensure_authenticated()
-        csrf = await self._fresh_csrf_token()
-
         url = f"{BASE_URL}/api/devices/{device_uuid}/functions"
         headers = {
-            "x-csrf-token": csrf,
             "x-requested-with": "XMLHttpRequest",
             "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
         }
-        data = {
-            "utf8": "✓",
-            "function[code]": code,
-            "function[name]": name,
-        }
+        return await self._post_action(
+            url,
+            lambda _csrf: {
+                "utf8": "✓",
+                "function[code]": code,
+                "function[name]": name,
+            },
+            headers,
+        )
 
-        response = await self._request(url, data=data, extra_headers=headers)
-        return response.status == 200
+    async def _post_action(
+        self,
+        url: str,
+        build_data: Callable[[str], dict[str, str]],
+        headers: dict[str, str],
+    ) -> bool:
+        """POST a device action, logging in again once if the session has expired.
+
+        Returns True when the portal accepted the action. Redirects are not
+        followed: a redirect to the sign-in page means the session expired,
+        any other redirect is the portal's normal response to a successful form post.
+        """
+        for attempt in range(2):
+            await self._ensure_authenticated()
+            csrf = await self._fresh_csrf_token()
+            response = await self._request(
+                url,
+                data=build_data(csrf),
+                allow_redirects=False,
+                extra_headers={**headers, "x-csrf-token": csrf},
+            )
+            response.release()
+            status = response.status
+
+            if self._is_session_expired(response):
+                if attempt == 0:
+                    _LOGGER.debug("Session expired during action (status %s)", status)
+                    self._clear_session()
+                    continue
+                if status == 403:
+                    # Logged in again and still forbidden: the action itself is refused.
+                    _LOGGER.debug("Action forbidden by One2Track after a fresh login")
+                    return False
+                self._clear_session()
+                raise AuthenticationError("Session rejected after logging in again")
+
+            if 200 <= status < 400:
+                return True
+
+            if status >= 500 or status == 429:
+                raise SiteUnavailableError(f"Action failed (status {status})")
+
+            _LOGGER.debug("Action rejected by One2Track (status %s)", status)
+            return False
+
+        return False  # pragma: no cover - loop always returns or raises
+
+    @staticmethod
+    def _is_session_expired(response) -> bool:
+        if response.status in (401, 403):
+            return True
+        if 300 <= response.status < 400:
+            return "sign_in" in response.headers.get("Location", "")
+        return False
 
     async def _get_device_data(self) -> list[TrackerDevice]:
         url = DEVICE_URL.format(account_id=self.account_id)
@@ -167,8 +235,8 @@ class GpsClient:
         if response.status in (401, 403):
             # Session/credentials confirmed rejected — force a fresh login next time.
             _LOGGER.debug("Session rejected (status %s), clearing cached session", response.status)
-            self._cookie = ""
-            self._csrf = ""
+            response.release()
+            self._clear_session()
             raise AuthenticationError(f"API returned status {response.status}")
 
         if response.status != 200:
@@ -176,6 +244,7 @@ class GpsClient:
             # session, the server is just having issues. Logging policy for
             # repeated failures lives in the coordinator, not here.
             _LOGGER.debug("Cannot get devices, status %s", response.status)
+            response.release()
             raise SiteUnavailableError(f"API returned status {response.status}")
 
         data = await response.json(content_type=None)

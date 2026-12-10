@@ -1,31 +1,27 @@
 send_message:
-  name: Send message
-  description: Send a text message to a One2Track device
   target:
     entity:
       integration: one2track
-      domain: device_tracker
+    device:
+      integration: one2track
   fields:
     message:
-      name: Message
-      description: The text message to send to the device
       required: true
       example: "Time to come home!"
       selector:
         text:
+          multiline: true
 
 force_update:
-  name: Force update
-  description: Activate positioning mode on a One2Track device for ~2 minutes
   target:
     entity:
       integration: one2track
-      domain: device_tracker
+    device:
+      integration: one2track
 
 power_off:
-  name: Power off
-  description: Remotely shut down a One2Track device
   target:
     entity:
       integration: one2track
-      domain: device_tracker
+    device:
+      integration: one2track

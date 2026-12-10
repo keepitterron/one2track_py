@@ -77,6 +77,39 @@
       "tumble": {
         "name": "Fall detected"
       }
+    },
+    "button": {
+      "locate": {
+        "name": "Locate now"
+      },
+      "power_off": {
+        "name": "Power off"
+      }
+    },
+    "notify": {
+      "message": {
+        "name": "Message"
+      }
+    }
+  },
+  "services": {
+    "send_message": {
+      "name": "Send message",
+      "description": "Send a text message to a One2Track watch.",
+      "fields": {
+        "message": {
+          "name": "Message",
+          "description": "The text shown on the watch."
+        }
+      }
+    },
+    "force_update": {
+      "name": "Locate now",
+      "description": "Ask a One2Track watch for a fresh position. The watch switches to active positioning for about 2 minutes and Home Assistant polls again shortly after."
+    },
+    "power_off": {
+      "name": "Power off",
+      "description": "Remotely shut down a One2Track watch."
     }
   }
 }
